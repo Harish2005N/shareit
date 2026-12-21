@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+.vite/
+.env
+.env.*
+!.env.example
+*.log
+npm-debug.log*
+.DS_Store
+coverage/
+*.zip
