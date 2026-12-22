@@ -280,10 +280,6 @@ export async function createShareSession(fileList, { onTransferUpdate, onReceive
         });
       };
       dc.onclose = () => {
-        const cur = transfers.get(transferId);
-        if (cur && cur.status === 'transferring') {
-          setTransfer(transferId, { status: 'failed', error: 'Receiver disconnected' });
-        }
         closePeer(transferId);
       };
       const offer = await peer.pc.createOffer();
