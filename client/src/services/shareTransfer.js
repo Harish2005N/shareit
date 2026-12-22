@@ -79,6 +79,39 @@ export async function createTextShareSession(text, { onClosed } = {}) {
   const { code, expiresAt } = res;
   let closed = false;
 
+  socket.on('share:relay-chunk', ({ transferId, chunk, eof }) => {
+    const r = relays.get(transferId);
+    if (!r) return;
+    if (eof) {
+      relays.delete(transferId);
+      if (r.received !== r.fileMeta.size) {
+        onFileState?.(r.fileMeta.id, { status: 'failed', error: 'File transfer was incomplete.' });
+        return;
+      }
+      const blob = new Blob(r.chunks, { type: r.fileMeta.mime || 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      blobUrls.set(r.fileMeta.id, url);
+      onFileState?.(r.fileMeta.id, { status: 'done', progress: 100, blobUrl: url });
+      socket.emit('share:complete', { code, transferId });
+      triggerDownload(url, r.fileMeta.name);
+      return;
+    }
+    if (!chunk) return;
+    const bytes = chunk instanceof ArrayBuffer ? chunk : new Uint8Array(chunk).buffer;
+    r.received += bytes.byteLength;
+    if (r.received > r.fileMeta.size) {
+      relays.delete(transferId);
+      onFileState?.(r.fileMeta.id, { status: 'failed', error: 'Received unexpected data size.' });
+      return;
+    }
+    r.chunks.push(bytes);
+    const now = Date.now();
+    if (now - r.lastUi > 120) {
+      r.lastUi = now;
+      onFileState?.(r.fileMeta.id, { status: 'transferring', progress: Math.round((r.received / r.fileMeta.size) * 100) });
+    }
+  });
+
   socket.on('share:closed', ({ reason }) => {
     if (closed) return;
     closed = true;
@@ -260,6 +293,49 @@ export async function createShareSession(fileList, { onTransferUpdate, onReceive
     }
   });
 
+  // Fallback: stream file in 16 KB chunks over Socket.IO if direct WebRTC failed.
+  socket.on('share:relay-start', async ({ fileId, transferId, receiverSocketId }) => {
+    const file = fileMap.get(fileId);
+    if (!file || closed) return;
+    closePeer(transferId);
+    setTransfer(transferId, {
+      id: transferId,
+      fileId,
+      name: file.name,
+      size: file.size,
+      progress: 0,
+      status: 'transferring',
+      error: null,
+      createdAt: Date.now(),
+    });
+    try {
+      let offset = 0;
+      let lastUi = 0;
+      while (offset < file.size) {
+        if (closed) return;
+        const buf = await file.slice(offset, offset + CHUNK).arrayBuffer();
+        const ack = await emitAck(socket, 'share:relay-chunk', {
+          code,
+          transferId,
+          toSocketId: receiverSocketId,
+          chunk: buf,
+          eof: false,
+        });
+        if (!ack.ok) throw new Error('Relay interrupted');
+        offset += buf.byteLength;
+        const now = Date.now();
+        if (now - lastUi > 120) {
+          lastUi = now;
+          setTransfer(transferId, { progress: Math.round((offset / file.size) * 100) });
+        }
+      }
+      await emitAck(socket, 'share:relay-chunk', { code, transferId, toSocketId: receiverSocketId, eof: true });
+      setTransfer(transferId, { progress: 100, status: 'awaiting' });
+    } catch (err) {
+      setTransfer(transferId, { status: 'failed', error: err.message || 'Transfer interrupted' });
+    }
+  });
+
   socket.on('share:signal', async ({ transferId, fromSocketId, data }) => {
     const peer = peers.get(transferId);
     if (!peer || peer.receiverSocketId !== fromSocketId || !data) return;
@@ -285,6 +361,39 @@ export async function createShareSession(fileList, { onTransferUpdate, onReceive
     if (transfers.has(transferId)) {
       setTransfer(transferId, { status: 'cancelled' });
       closePeer(transferId);
+    }
+  });
+
+  socket.on('share:relay-chunk', ({ transferId, chunk, eof }) => {
+    const r = relays.get(transferId);
+    if (!r) return;
+    if (eof) {
+      relays.delete(transferId);
+      if (r.received !== r.fileMeta.size) {
+        onFileState?.(r.fileMeta.id, { status: 'failed', error: 'File transfer was incomplete.' });
+        return;
+      }
+      const blob = new Blob(r.chunks, { type: r.fileMeta.mime || 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      blobUrls.set(r.fileMeta.id, url);
+      onFileState?.(r.fileMeta.id, { status: 'done', progress: 100, blobUrl: url });
+      socket.emit('share:complete', { code, transferId });
+      triggerDownload(url, r.fileMeta.name);
+      return;
+    }
+    if (!chunk) return;
+    const bytes = chunk instanceof ArrayBuffer ? chunk : new Uint8Array(chunk).buffer;
+    r.received += bytes.byteLength;
+    if (r.received > r.fileMeta.size) {
+      relays.delete(transferId);
+      onFileState?.(r.fileMeta.id, { status: 'failed', error: 'Received unexpected data size.' });
+      return;
+    }
+    r.chunks.push(bytes);
+    const now = Date.now();
+    if (now - r.lastUi > 120) {
+      r.lastUi = now;
+      onFileState?.(r.fileMeta.id, { status: 'transferring', progress: Math.round((r.received / r.fileMeta.size) * 100) });
     }
   });
 
@@ -348,6 +457,7 @@ export async function joinShareSession(rawCode, { onFileState, onClosed }) {
 
   const { code, kind = 'files', senderName, files = [], text = '', contentType = 'text', expiresAt, iceServers } = res;
   const peers = new Map(); // transferId -> { pc, pending, fileId, timer }
+  const relays = new Map(); // transferId -> { fileMeta, chunks, received, lastUi }
   const blobUrls = new Map(); // fileId -> objectURL
   let closed = false;
 
@@ -389,6 +499,39 @@ export async function joinShareSession(rawCode, { onFileState, onClosed }) {
     }
   });
 
+  socket.on('share:relay-chunk', ({ transferId, chunk, eof }) => {
+    const r = relays.get(transferId);
+    if (!r) return;
+    if (eof) {
+      relays.delete(transferId);
+      if (r.received !== r.fileMeta.size) {
+        onFileState?.(r.fileMeta.id, { status: 'failed', error: 'File transfer was incomplete.' });
+        return;
+      }
+      const blob = new Blob(r.chunks, { type: r.fileMeta.mime || 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      blobUrls.set(r.fileMeta.id, url);
+      onFileState?.(r.fileMeta.id, { status: 'done', progress: 100, blobUrl: url });
+      socket.emit('share:complete', { code, transferId });
+      triggerDownload(url, r.fileMeta.name);
+      return;
+    }
+    if (!chunk) return;
+    const bytes = chunk instanceof ArrayBuffer ? chunk : new Uint8Array(chunk).buffer;
+    r.received += bytes.byteLength;
+    if (r.received > r.fileMeta.size) {
+      relays.delete(transferId);
+      onFileState?.(r.fileMeta.id, { status: 'failed', error: 'Received unexpected data size.' });
+      return;
+    }
+    r.chunks.push(bytes);
+    const now = Date.now();
+    if (now - r.lastUi > 120) {
+      r.lastUi = now;
+      onFileState?.(r.fileMeta.id, { status: 'transferring', progress: Math.round((r.received / r.fileMeta.size) * 100) });
+    }
+  });
+
   socket.on('share:closed', ({ reason }) => {
     closed = true;
     [...peers.keys()].forEach(closePeer);
@@ -413,22 +556,28 @@ export async function joinShareSession(rawCode, { onFileState, onClosed }) {
     const transferId = crypto.randomUUID();
     onFileState?.(fileMeta.id, { status: 'connecting', progress: 0, error: null });
 
+    const startRelayFallback = async () => {
+      if (closed || relays.has(transferId)) return;
+      closePeer(transferId);
+      relays.set(transferId, { fileMeta, chunks: [], received: 0, lastUi: 0 });
+      onFileState?.(fileMeta.id, { status: 'transferring', progress: 0, error: null });
+      const ack = await emitAck(socket, 'share:relay-start', { code, fileId: fileMeta.id, transferId });
+      if (!ack.ok) {
+        relays.delete(transferId);
+        onFileState?.(fileMeta.id, { status: 'failed', error: ack.error === 'EXPIRED' ? 'Share code expired.' : 'Could not transfer file.' });
+      }
+    };
+
     const peer = makePeer(
       iceServers,
       (candidate) => socket.emit('share:signal', { code, transferId, data: { candidate } }),
       () => {
-        if (peers.has(transferId)) {
-          onFileState?.(fileMeta.id, { status: 'failed', error: 'Direct connection failed. Ensure both devices are online.' });
-          closePeer(transferId);
-        }
+        if (peers.has(transferId)) startRelayFallback();
       },
     );
     peer.fileId = fileMeta.id;
     peer.timer = setTimeout(() => {
-      if (peers.has(transferId)) {
-        onFileState?.(fileMeta.id, { status: 'failed', error: 'Connection timed out. Please try again.' });
-        closePeer(transferId);
-      }
+      if (peers.has(transferId)) startRelayFallback();
     }, CONNECT_TIMEOUT);
 
     peer.pc.ondatachannel = (ev) => {

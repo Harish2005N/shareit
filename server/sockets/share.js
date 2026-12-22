@@ -249,6 +249,49 @@ export function initShareNamespace(io) {
       }
     });
 
+    // Receiver asks sender to stream via Socket.IO relay when direct WebRTC fails.
+    socket.on('share:relay-start', (payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      try {
+        if (++burst > 60) return reply({ ok: false, error: 'RATE_LIMITED' });
+        const msg = fileActionSchema.parse(payload);
+        const share = shares.get(msg.code);
+        if (!share || share.expiresAt <= Date.now()) return reply({ ok: false, error: 'EXPIRED' });
+        if (!share.receivers.has(socket.id)) return reply({ ok: false, error: 'NOT_JOINED' });
+        const file = share.files.find((f) => f.id === msg.fileId);
+        if (!file) return reply({ ok: false, error: 'FILE_NOT_FOUND' });
+        nsp.to(share.senderSocketId).emit('share:relay-start', {
+          code: msg.code,
+          fileId: msg.fileId,
+          transferId: msg.transferId,
+          receiverSocketId: socket.id,
+        });
+        reply({ ok: true });
+      } catch {
+        reply({ ok: false, error: 'BAD_REQUEST' });
+      }
+    });
+
+    // Streams 16 KB chunks in-memory from sender to receiver (nothing stored on server).
+    socket.on('share:relay-chunk', (payload, ack) => {
+      const reply = typeof ack === 'function' ? ack : () => {};
+      try {
+        const code = String(payload?.code || '').replace(/\D/g, '');
+        const share = shares.get(code);
+        if (!share || share.senderSocketId !== socket.id) return reply({ ok: false, error: 'FORBIDDEN' });
+        if (!payload?.toSocketId || !share.receivers.has(payload.toSocketId)) return reply({ ok: false, error: 'FORBIDDEN' });
+        nsp.to(payload.toSocketId).emit('share:relay-chunk', {
+          code,
+          transferId: payload.transferId,
+          chunk: payload.chunk,
+          eof: Boolean(payload.eof),
+        });
+        reply({ ok: true });
+      } catch {
+        reply({ ok: false, error: 'BAD_REQUEST' });
+      }
+    });
+
     // WebRTC SDP / ICE signalling between sender and a joined receiver.
     socket.on('share:signal', (payload, ack) => {
       const reply = typeof ack === 'function' ? ack : () => {};
