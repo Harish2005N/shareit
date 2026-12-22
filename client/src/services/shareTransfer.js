@@ -2,10 +2,12 @@ import { io } from 'socket.io-client';
 import { API_URL, getToken } from './api.js';
 
 const CHUNK = 16 * 1024;
+const RELAY_CHUNK = 48 * 1024; // fits under server's 64 KB maxHttpBufferSize
+const RELAY_PIPELINE = 4;
 const READ_BLOCK = 256 * 1024;
 const HIGH_WATER = 1024 * 1024;
 const LOW_WATER = 256 * 1024;
-const CONNECT_TIMEOUT = 20_000;
+const CONNECT_TIMEOUT = 5000;
 
 function connectShareSocket(withAuth = false) {
   const base = API_URL ? `${API_URL}/share` : '/share';
@@ -293,7 +295,7 @@ export async function createShareSession(fileList, { onTransferUpdate, onReceive
     }
   });
 
-  // Fallback: stream file in 16 KB chunks over Socket.IO if direct WebRTC failed.
+  // Fallback: stream file in 48 KB pipelined chunks over Socket.IO if direct WebRTC failed.
   socket.on('share:relay-start', async ({ fileId, transferId, receiverSocketId }) => {
     const file = fileMap.get(fileId);
     if (!file || closed) return;
@@ -311,24 +313,30 @@ export async function createShareSession(fileList, { onTransferUpdate, onReceive
     try {
       let offset = 0;
       let lastUi = 0;
+      const inFlight = new Set();
       while (offset < file.size) {
         if (closed) return;
-        const buf = await file.slice(offset, offset + CHUNK).arrayBuffer();
-        const ack = await emitAck(socket, 'share:relay-chunk', {
+        const buf = await file.slice(offset, offset + RELAY_CHUNK).arrayBuffer();
+        offset += buf.byteLength;
+        const p = emitAck(socket, 'share:relay-chunk', {
           code,
           transferId,
           toSocketId: receiverSocketId,
           chunk: buf,
           eof: false,
+        }).then((ack) => {
+          inFlight.delete(p);
+          if (!ack.ok) throw new Error('Relay interrupted');
         });
-        if (!ack.ok) throw new Error('Relay interrupted');
-        offset += buf.byteLength;
+        inFlight.add(p);
+        if (inFlight.size >= RELAY_PIPELINE) await Promise.race(inFlight);
         const now = Date.now();
         if (now - lastUi > 120) {
           lastUi = now;
           setTransfer(transferId, { progress: Math.round((offset / file.size) * 100) });
         }
       }
+      await Promise.all(inFlight);
       await emitAck(socket, 'share:relay-chunk', { code, transferId, toSocketId: receiverSocketId, eof: true });
       setTransfer(transferId, { progress: 100, status: 'awaiting' });
     } catch (err) {
