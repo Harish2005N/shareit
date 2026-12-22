@@ -16,9 +16,21 @@ const fileMetaSchema = z.object({
   mime: z.string().max(150).optional().default('application/octet-stream'),
 });
 
-const createShareSchema = z.object({
-  files: z.array(fileMetaSchema).min(1).max(MAX_FILES_PER_SHARE),
-});
+const createShareSchema = z.union([
+  z.object({
+    files: z.array(fileMetaSchema).min(1).max(MAX_FILES_PER_SHARE),
+  }),
+  z.object({
+    text: z.string().trim().min(1).max(100_000),
+  }),
+]);
+
+function detectTextType(content) {
+  const t = content.trim();
+  if (/^https?:\/\/\S+$/i.test(t)) return 'url';
+  if (/[{};]|=>|\bfunction\b|\bconst\b|\bimport\b|<\/?[a-z]+>/.test(t) && t.includes('\n')) return 'code';
+  return 'text';
+}
 
 const joinShareSchema = z.object({
   code: z.string().transform((s) => s.replace(/\D/g, '')).refine((s) => s.length === 6, 'Enter a 6-digit code'),
@@ -121,14 +133,35 @@ export function initShareNamespace(io) {
         if (ownedCodes.size >= MAX_ACTIVE_SHARES_PER_SOCKET) {
           return reply({ ok: false, error: 'Stop an existing share before creating another.' });
         }
-        const { files } = createShareSchema.parse(payload);
+        const parsed = createShareSchema.parse(payload);
+        const code = generateCode(shares);
+        const expiresAt = Date.now() + SHARE_TTL_MS;
+
+        if ('text' in parsed) {
+          const contentType = detectTextType(parsed.text);
+          shares.set(code, {
+            kind: 'text',
+            code,
+            senderSocketId: socket.id,
+            senderUserId: String(user._id),
+            senderName: user.name.split(' ')[0] || 'Someone',
+            text: parsed.text,
+            contentType,
+            files: [],
+            expiresAt,
+            receivers: new Set(),
+          });
+          ownedCodes.add(code);
+          return reply({ ok: true, kind: 'text', code, expiresAt, contentType });
+        }
+
+        const { files } = parsed;
         for (const f of files) {
           const problem = validateFileMeta({ name: f.name, mime: f.mime, size: f.size }, env.maxFileSizeBytes);
           if (problem) return reply({ ok: false, error: `${f.name}: ${problem}` });
         }
-        const code = generateCode(shares);
-        const expiresAt = Date.now() + SHARE_TTL_MS;
         shares.set(code, {
+          kind: 'files',
           code,
           senderSocketId: socket.id,
           senderUserId: String(user._id),
@@ -138,7 +171,7 @@ export function initShareNamespace(io) {
           receivers: new Set(),
         });
         ownedCodes.add(code);
-        reply({ ok: true, code, expiresAt, iceServers: buildIceServers() });
+        reply({ ok: true, kind: 'files', code, expiresAt, iceServers: buildIceServers() });
       } catch (err) {
         if (err?.code === 'UNAUTHENTICATED' || err?.code === 'DEVICE_REVOKED') {
           return reply({ ok: false, error: 'Sign in to share files.' });
@@ -179,11 +212,14 @@ export function initShareNamespace(io) {
         });
         reply({
           ok: true,
+          kind: share.kind || 'files',
           code,
           senderName: share.senderName,
-          files: share.files,
+          files: share.files || [],
+          text: share.text || '',
+          contentType: share.contentType || 'text',
           expiresAt: share.expiresAt,
-          iceServers: buildIceServers(),
+          iceServers: share.kind === 'text' ? [] : buildIceServers(),
         });
       } catch {
         reply({ ok: false, error: 'Enter a valid 6-digit code.' });

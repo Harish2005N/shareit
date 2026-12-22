@@ -63,6 +63,50 @@ export function formatShareCode(code = '') {
 }
 
 /**
+ * Starts a pairless text/link share session.
+ * Returns a controller with { code, expiresAt, shareUrl, text, stop() }.
+ */
+export async function createTextShareSession(text, { onClosed } = {}) {
+  const socket = connectShareSocket(true);
+  await waitConnected(socket);
+
+  const res = await emitAck(socket, 'share:create', { text });
+  if (!res.ok) {
+    socket.disconnect();
+    throw new Error(res.error || 'Could not generate a share code.');
+  }
+
+  const { code, expiresAt } = res;
+  let closed = false;
+
+  socket.on('share:closed', ({ reason }) => {
+    if (closed) return;
+    closed = true;
+    socket.disconnect();
+    onClosed?.(reason || 'expired');
+  });
+
+  socket.on('disconnect', () => {
+    if (closed) return;
+    closed = true;
+    onClosed?.('disconnected');
+  });
+
+  return {
+    code,
+    expiresAt,
+    shareUrl: `${window.location.origin}/receive?code=${code}`,
+    text,
+    stop() {
+      if (closed) return;
+      closed = true;
+      socket.emit('share:close', { code });
+      socket.disconnect();
+    },
+  };
+}
+
+/**
  * Starts a pairless sender session for the given File objects.
  * Returns a controller with { code, expiresAt, shareUrl, files, stop() }.
  */
@@ -302,7 +346,7 @@ export async function joinShareSession(rawCode, { onFileState, onClosed }) {
     throw new Error(res.error || 'Invalid or expired code.');
   }
 
-  const { code, senderName, files, expiresAt, iceServers } = res;
+  const { code, kind = 'files', senderName, files = [], text = '', contentType = 'text', expiresAt, iceServers } = res;
   const peers = new Map(); // transferId -> { pc, pending, fileId, timer }
   const blobUrls = new Map(); // fileId -> objectURL
   let closed = false;
@@ -458,8 +502,11 @@ export async function joinShareSession(rawCode, { onFileState, onClosed }) {
 
   return {
     code,
+    kind,
     senderName,
     files,
+    text,
+    contentType,
     expiresAt,
     downloadFile,
     leave() {

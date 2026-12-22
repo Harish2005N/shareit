@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, Camera, CheckCircle2, Download, FileDown, X, XCircle } from 'lucide-react';
+import { ArrowLeft, Camera, Check, CheckCircle2, Copy, Download, ExternalLink, FileDown, X, XCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
+import { copyText } from '../components/Clips.jsx';
 import { formatShareCode, joinShareSession } from '../services/shareTransfer.js';
 import { formatBytes, formatCountdown } from '../utils/format.js';
 import { ProgressBar, Spinner } from '../components/ui.jsx';
@@ -91,6 +92,7 @@ export default function ReceivePage() {
   const [fileStates, setFileStates] = useState({}); // fileId -> { status, progress, error, blobUrl }
   const [closedMsg, setClosedMsg] = useState('');
   const [now, setNow] = useState(Date.now());
+  const [copiedText, setCopiedText] = useState(false);
 
   useEffect(() => {
     if (!session) return undefined;
@@ -137,7 +139,15 @@ export default function ReceivePage() {
         },
       });
       sessionRef.current = joined;
-      setSession({ code: joined.code, senderName: joined.senderName, files: joined.files, expiresAt: joined.expiresAt });
+      setSession({
+        code: joined.code,
+        kind: joined.kind,
+        senderName: joined.senderName,
+        files: joined.files,
+        text: joined.text,
+        contentType: joined.contentType,
+        expiresAt: joined.expiresAt,
+      });
       setNow(Date.now());
       setParams({ code: joined.code }, { replace: true });
     } catch (err) {
@@ -268,9 +278,11 @@ export default function ReceivePage() {
                   <p className="text-xs font-medium uppercase tracking-wider text-brand-600">
                     Code {formatShareCode(session.code)}
                   </p>
-                  <h1 className="text-xl font-semibold">Files from {session.senderName}</h1>
+                  <h1 className="text-xl font-semibold">
+                    {session.kind === 'text' ? `Clipboard from ${session.senderName}` : `Files from ${session.senderName}`}
+                  </h1>
                   <p className="text-xs text-slate-500">
-                    {closedMsg ? closedMsg : <>Expires in <b className="tabular-nums">{formatCountdown(remaining)}</b> · Direct peer-to-peer download</>}
+                    {closedMsg ? closedMsg : <>Expires in <b className="tabular-nums">{formatCountdown(remaining)}</b>{session.kind === 'text' ? '' : ' · Direct peer-to-peer download'}</>}
                   </p>
                 </div>
                 <button onClick={reset} className="btn-ghost !py-1.5 !text-xs">Enter another code</button>
@@ -283,43 +295,80 @@ export default function ReceivePage() {
                 </div>
               )}
 
-              <ul className="space-y-2.5">
-                {session.files.map((f) => {
-                  const st = fileStates[f.id] || {};
-                  const busy = st.status === 'connecting' || st.status === 'transferring';
-                  const done = st.status === 'done';
-                  return (
-                    <li key={f.id} className="rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium">{f.name}</p>
-                          <p className="text-xs text-slate-500">{formatBytes(f.size)}</p>
-                        </div>
-                        {done ? (
-                          <button onClick={() => sessionRef.current?.downloadFile(f)} className="btn-secondary shrink-0 !py-1.5 !text-xs">
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Save again
-                          </button>
-                        ) : (
-                          <button
-                            onClick={() => sessionRef.current?.downloadFile(f)}
-                            disabled={busy || Boolean(closedMsg)}
-                            className="btn-primary shrink-0 !py-1.5 !text-xs"
-                          >
-                            {busy ? <><Spinner className="h-3.5 w-3.5" /> {st.status === 'transferring' ? `${st.progress || 0}%` : 'Connecting'}</> : <><Download className="h-3.5 w-3.5" /> Download</>}
-                          </button>
-                        )}
-                      </div>
-                      {busy && <div className="mt-2.5"><ProgressBar value={st.progress || 0} /></div>}
-                      {st.error && <p className="mt-2 text-xs text-rose-600">{st.error}</p>}
-                    </li>
-                  );
-                })}
-              </ul>
+              {session.kind === 'text' ? (
+                <div className="space-y-3">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-800/40">
+                    {session.contentType === 'url' ? (
+                      <a href={session.text} target="_blank" rel="noopener noreferrer" className="break-all text-sm text-brand-600 hover:underline">
+                        {session.text}
+                      </a>
+                    ) : (
+                      <pre className={`max-h-72 overflow-auto whitespace-pre-wrap break-words text-sm ${session.contentType === 'code' ? 'font-mono' : 'font-sans'}`}>
+                        {session.text}
+                      </pre>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      onClick={async () => {
+                        if (await copyText(session.text)) {
+                          setCopiedText(true);
+                          setTimeout(() => setCopiedText(false), 1800);
+                        }
+                      }}
+                      className="btn-primary flex-1"
+                    >
+                      {copiedText ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                      {copiedText ? 'Copied' : 'Copy to clipboard'}
+                    </button>
+                    {session.contentType === 'url' && (
+                      <a href={session.text} target="_blank" rel="noopener noreferrer" className="btn-secondary">
+                        <ExternalLink className="h-4 w-4" /> Open link
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <ul className="space-y-2.5">
+                    {session.files.map((f) => {
+                      const st = fileStates[f.id] || {};
+                      const busy = st.status === 'connecting' || st.status === 'transferring';
+                      const done = st.status === 'done';
+                      return (
+                        <li key={f.id} className="rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-medium">{f.name}</p>
+                              <p className="text-xs text-slate-500">{formatBytes(f.size)}</p>
+                            </div>
+                            {done ? (
+                              <button onClick={() => sessionRef.current?.downloadFile(f)} className="btn-secondary shrink-0 !py-1.5 !text-xs">
+                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Save again
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => sessionRef.current?.downloadFile(f)}
+                                disabled={busy || Boolean(closedMsg)}
+                                className="btn-primary shrink-0 !py-1.5 !text-xs"
+                              >
+                                {busy ? <><Spinner className="h-3.5 w-3.5" /> {st.status === 'transferring' ? `${st.progress || 0}%` : 'Connecting'}</> : <><Download className="h-3.5 w-3.5" /> Download</>}
+                              </button>
+                            )}
+                          </div>
+                          {busy && <div className="mt-2.5"><ProgressBar value={st.progress || 0} /></div>}
+                          {st.error && <p className="mt-2 text-xs text-rose-600">{st.error}</p>}
+                        </li>
+                      );
+                    })}
+                  </ul>
 
-              {session.files.length > 1 && !closedMsg && (
-                <button onClick={downloadAll} className="btn-primary w-full">
-                  <Download className="h-4 w-4" /> Download all ({session.files.length} files)
-                </button>
+                  {session.files.length > 1 && !closedMsg && (
+                    <button onClick={downloadAll} className="btn-primary w-full">
+                      <Download className="h-4 w-4" /> Download all ({session.files.length} files)
+                    </button>
+                  )}
+                </>
               )}
             </div>
           )}
